@@ -4,8 +4,15 @@ import numpy as np
 import requests
 import os
 import csv
+import time
 from datetime import datetime
+from io import BytesIO
 import math
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
 
 st.markdown('<link rel="stylesheet" href="style.css">', unsafe_allow_html=True)
 
@@ -18,8 +25,104 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-REQUEST_URL = "https://app.rakuten.co.jp/services/api/IchibaItem/Search/20170706"
-APP_ID = 1027604414937000350
+# 旧 app.rakuten.co.jp は 2026-05-14 に停止した。503 の本文は JSON ではないため、
+# response.json() が「Expecting value」で落ちる。
+REQUEST_URL = "https://openapi.rakuten.co.jp/ichibams/api/IchibaItem/Search/20260701"
+ALLOWED_SITE = "https://tonya.co.jp"
+REQUEST_INTERVAL_SEC = 1.1
+
+
+def load_local_secrets():
+    """起動ディレクトリに依存せず、secrets.toml を読む。"""
+    if tomllib is None:
+        return {}
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(script_dir, ".streamlit", "secrets.toml"),
+        os.path.normpath(os.path.join(
+            script_dir, "..", "..", "..", "..", "04_Archives", "07_Development", ".streamlit", "secrets.toml"
+        )),
+    ]
+    for path in candidates:
+        try:
+            with open(path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            continue
+    return {}
+
+
+LOCAL_SECRETS = load_local_secrets()
+
+
+def get_setting(name, default=""):
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    if name in LOCAL_SECRETS:
+        return str(LOCAL_SECRETS[name]).strip()
+    return os.environ.get(name, default).strip()
+
+
+def search_rakuten(params):
+    """楽天市場の商品検索APIを1回呼ぶ。認証不足と非JSON応答は例外にする。"""
+    app_id = get_setting("RAKUTEN_APP_ID")
+    access_key = get_setting("RAKUTEN_ACCESS_KEY")
+    if not app_id or not access_key:
+        raise RuntimeError(
+            "楽天のアプリID（applicationId）とアクセスキー（accessKey）が未設定です。"
+            ".streamlit/secrets.toml の RAKUTEN_APP_ID と RAKUTEN_ACCESS_KEY を確認してください。"
+        )
+
+    query = dict(params)
+    query["applicationId"] = app_id
+    headers = {
+        "accessKey": access_key,
+        "Origin": ALLOWED_SITE,
+        "Referer": ALLOWED_SITE + "/",
+    }
+    response = requests.get(REQUEST_URL, params=query, headers=headers, timeout=30)
+    time.sleep(REQUEST_INTERVAL_SEC)
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"楽天APIが JSON 以外を返しました（HTTP {response.status_code}）。"
+        ) from exc
+
+    if response.status_code != 200 or "error" in result or "errors" in result:
+        message = ""
+        if isinstance(result, dict):
+            message = result.get("error_description") or ""
+            errors = result.get("errors")
+            if isinstance(errors, dict):
+                message = errors.get("errorMessage") or message
+        raise RuntimeError(
+            f"楽天APIエラー（HTTP {response.status_code}）: {message or '応答を確認してください'}"
+        )
+    return result
+
+
+def read_csv_flexible(uploaded_file):
+    """UTF-8（BOM付き）と Shift_JIS の商品マスタを読む。"""
+    raw = uploaded_file.getvalue() if hasattr(uploaded_file, "getvalue") else uploaded_file.read()
+    last_error = None
+    for encoding in ("utf-8-sig", "utf-8", "cp932"):
+        try:
+            return pd.read_csv(BytesIO(raw), encoding=encoding)
+        except Exception as exc:
+            last_error = exc
+    raise last_error
+
+
+def to_int_price(value):
+    """16800.000 のような文字列や小数を整数円にする。"""
+    if pd.isna(value) or str(value).strip() == "":
+        raise ValueError("価格が空です")
+    return int(float(str(value).replace(",", "")))
+
 
 st.title('楽天市場 最安値価格検索')
 
@@ -62,20 +165,16 @@ if selected_item == '個別検索':
             "minPrice": minPrice,
             "maxPrice": maxPrice,
             "hasReviewFlag": review,
-            "applicationId": [APP_ID],
             "availability": 1,
             "hits": hits,
             "page": 1,
             'sort': '+itemPrice',
         }
 
-        # リクエスト
-        response = requests.get(REQUEST_URL, search_params)
-        result = response.json()
-
-        # APIエラーチェック
-        if 'error' in result:
-            st.error(f"API エラー: {result.get('error_description', '不明なエラー')}")
+        try:
+            result = search_rakuten(search_params)
+        except RuntimeError as api_error:
+            st.error(str(api_error))
             st.stop()
 
         # 検索結果チェック
@@ -176,43 +275,53 @@ if selected_item == 'csv検索':
     if uploaded_file1 is not None:
         if uploaded_file2 is None:
             try:
-                # アップロードされたファイルをShift_JISで読み込み
-                df = pd.read_csv(uploaded_file1, encoding='utf-8')
+                df = read_csv_flexible(uploaded_file1)
+                required_columns = ['JANコード', '仕入単価', '通販単価', '商品コード', '税率区分名', '商品分類6名']
+                missing_columns = [name for name in required_columns if name not in df.columns]
+                if missing_columns:
+                    raise RuntimeError("csv1に必要な列がありません: " + "、".join(missing_columns))
 
                 # 結果を格納するリスト
                 item_list = []
 
                 # CSVの各行を処理する
                 for index, row in df.iterrows():
-                    search_keyword = row['JANコード']
-                    minPrice = int(row['仕入単価'])
-                    maxPrice = int(row['通販単価']*1.5)
+                    search_keyword = str(row['JANコード']).strip()
+                    if search_keyword.endswith('.0'):
+                        search_keyword = search_keyword[:-2]
+                    if search_keyword == '' or search_keyword.lower() == 'nan':
+                        continue
+                    try:
+                        minPrice = to_int_price(row['仕入単価'])
+                        maxPrice = to_int_price(float(row['通販単価']) * 1.5)
+                        purchase_cost = to_int_price(row['仕入単価'])
+                        web_price = to_int_price(row['通販単価'])
+                    except (ValueError, TypeError):
+                        continue
                     product_code = row['商品コード']
-                    purchase_cost = int(row['仕入単価']) 
-                    web_price = int(row['通販単価']) 
-                    tax_class = row['税率区分名'] 
-                    ships_free = row['商品分類6名'] 
-                    
-                    # 入力パラメータ（自社店舗除外のため検索件数を増やす）
+                    tax_class = row['税率区分名']
+                    ships_free = row['商品分類6名']
+
+                    # 自社店舗を除外するため、最安から数件取る
                     search_params = {
                         "format": "json",
                         "keyword": search_keyword,
                         "NGKeyword": ng_keyword,
                         "minPrice": minPrice,
                         "maxPrice": maxPrice,
-                        "applicationId": APP_ID,
                         "availability": 1,
                         "hits": 5,
                         "page": 1,
                         'sort': '+itemPrice',
                     }
 
-                    # リクエストを送信
-                    response = requests.get(REQUEST_URL, search_params)
-                    result = response.json()
-
-                    # APIエラーまたは検索結果なしの場合はスキップ
-                    if 'error' in result or 'Items' not in result or len(result['Items']) == 0:
+                    try:
+                        result = search_rakuten(search_params)
+                    except RuntimeError as api_error:
+                        if "未設定" in str(api_error):
+                            raise
+                        continue
+                    if 'Items' not in result or len(result['Items']) == 0:
                         continue
 
                     # 格納（自社店舗を除外して最安値1件のみ取得）
@@ -234,9 +343,11 @@ if selected_item == 'csv検索':
                         item_list.append(tmp_item.copy())
                         break  # 最安値1件のみ取得したらループを抜ける
 
+                if not item_list:
+                    raise RuntimeError("検索結果がありませんでした。JANコード、価格の範囲、除外ワードを確認してください。")
+
                 # 結果をDataFrameに変換
                 df_result = pd.DataFrame(item_list)
-
 
                 # カラムの順番と名前を変更
                 df_result = df_result.reindex(columns=['商品コード', 'mediumImageUrls', 'shopName', 'itemName', 'itemUrl', 'itemPrice', 'pointRate', 'postageFlag', 'endTime', '仕入単価', '通販単価', '税率区分名', '商品分類6名'])
@@ -335,8 +446,10 @@ if selected_item == 'csv検索':
         
         else:
             try:
-                df1 = pd.read_csv(uploaded_file1, encoding='utf-8')
-                df2 = pd.read_csv(uploaded_file2, encoding='cp932')
+                df1 = read_csv_flexible(uploaded_file1)
+                df2 = read_csv_flexible(uploaded_file2)
+                df1['商品コード'] = df1['商品コード'].map(lambda value: str(value).strip().removesuffix('.0'))
+                df2['商品コード'] = df2['商品コード'].map(lambda value: str(value).strip().removesuffix('.0'))
                 df_merged = pd.merge(df1, df2, on='商品コード', how='inner')
                 df_merged = df_merged[['商品コード', '商品名', 'JANコード', '通販単価', '仕入単価', '税率区分名', '商品分類6名']]
 
@@ -345,35 +458,41 @@ if selected_item == 'csv検索':
 
                 # CSVの各行を処理する
                 for index, row in df_merged.iterrows():
-                    search_keyword = row['JANコード']
-                    minPrice = int(row['仕入単価'])
-                    maxPrice = int(row['通販単価']*1.5)
+                    search_keyword = str(row['JANコード']).strip()
+                    if search_keyword.endswith('.0'):
+                        search_keyword = search_keyword[:-2]
+                    if search_keyword == '' or search_keyword.lower() == 'nan':
+                        continue
+                    try:
+                        minPrice = to_int_price(row['仕入単価'])
+                        maxPrice = to_int_price(float(row['通販単価']) * 1.5)
+                        purchase_cost = to_int_price(row['仕入単価'])
+                        web_price = to_int_price(row['通販単価'])
+                    except (ValueError, TypeError):
+                        continue
                     product_code = row['商品コード']
-                    purchase_cost = int(row['仕入単価']) 
-                    web_price = int(row['通販単価']) 
-                    tax_class = row['税率区分名'] 
-                    ships_free = row['商品分類6名'] 
+                    tax_class = row['税率区分名']
+                    ships_free = row['商品分類6名']
 
-                    # 入力パラメータ（自社店舗除外のため検索件数を増やす）
                     search_params = {
                         "format": "json",
                         "keyword": search_keyword,
                         "NGKeyword": ng_keyword,
                         "minPrice": minPrice,
                         "maxPrice": maxPrice,
-                        "applicationId": APP_ID,
                         "availability": 1,
                         "hits": 5,
                         "page": 1,
                         'sort': '+itemPrice',
                     }
 
-                    # リクエストを送信
-                    response = requests.get(REQUEST_URL, search_params)
-                    result = response.json()
-
-                    # APIエラーまたは検索結果なしの場合はスキップ
-                    if 'error' in result or 'Items' not in result or len(result['Items']) == 0:
+                    try:
+                        result = search_rakuten(search_params)
+                    except RuntimeError as api_error:
+                        if "未設定" in str(api_error):
+                            raise
+                        continue
+                    if 'Items' not in result or len(result['Items']) == 0:
                         continue
 
                     # 格納（自社店舗を除外して最安値1件のみ取得）
@@ -394,6 +513,9 @@ if selected_item == 'csv検索':
                         tmp_item['商品分類6名'] = ships_free
                         item_list.append(tmp_item.copy())
                         break  # 最安値1件のみ取得したらループを抜ける
+
+                if not item_list:
+                    raise RuntimeError("検索結果がありませんでした。JANコード、価格の範囲、除外ワードを確認してください。")
 
                 # 結果をDataFrameに変換
                 df_result = pd.DataFrame(item_list)
