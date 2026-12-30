@@ -14,13 +14,58 @@ try:
 except ModuleNotFoundError:
     tomllib = None
 
+st.set_page_config(page_title="楽天市場 最安値価格検索", layout="wide")
+
 st.markdown('<link rel="stylesheet" href="style.css">', unsafe_allow_html=True)
 
 st.markdown("""
     <style>
-    .st-emotion-cache-yw8pof {
-        padding: 2rem 2rem 10rem!important;
-        max-width: 100%!important;
+    [data-testid="stMainBlockContainer"] {
+        padding: 1.5rem 1.5rem 4rem !important;
+        max-width: 100% !important;
+    }
+    .rakuten-result {
+        overflow-x: auto;
+        margin-top: 0.5rem;
+    }
+    .rakuten-result table {
+        width: max-content;
+        min-width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        line-height: 1.4;
+    }
+    .rakuten-result th,
+    .rakuten-result td {
+        border: 1px solid #ddd;
+        padding: 8px 10px;
+        vertical-align: middle;
+        text-align: left;
+    }
+    .rakuten-result th {
+        white-space: nowrap;
+        background: #f6f3ee;
+        font-weight: 600;
+    }
+    .rakuten-result td {
+        white-space: nowrap;
+    }
+    .rakuten-result img {
+        width: 80px;
+        height: 80px;
+        object-fit: contain;
+        display: block;
+    }
+    .rakuten-result a {
+        color: #1a4f8b;
+        text-decoration: none;
+    }
+    .rakuten-result .no-image {
+        display: inline-block;
+        width: 80px;
+        color: #888;
+        text-align: center;
+        white-space: nowrap;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -66,14 +111,50 @@ def get_setting(name, default=""):
     return os.environ.get(name, default).strip()
 
 
+def current_credentials():
+    """画面入力があればそれを使い、無ければ secrets を使う。"""
+    app_id = str(st.session_state.get("rakuten_app_id", "")).strip() or get_setting("RAKUTEN_APP_ID")
+    access_key = str(st.session_state.get("rakuten_access_key", "")).strip() or get_setting("RAKUTEN_ACCESS_KEY")
+    return app_id, access_key
+
+
+def render_rakuten_credentials():
+    """公開アプリでは secrets.toml が無いので、未設定のときだけ入力欄を出す。
+
+    secrets から読めた値は画面に出さない。アクセスキーが公開ページへ漏れないようにする。
+    """
+    stored_id = get_setting("RAKUTEN_APP_ID")
+    stored_key = get_setting("RAKUTEN_ACCESS_KEY")
+    if stored_id and stored_key:
+        return
+
+    st.sidebar.warning("楽天の認証情報が未設定です")
+    app_id = st.sidebar.text_input(
+        "アプリID（applicationId）",
+        value=str(st.session_state.get("rakuten_app_id", "")),
+    )
+    access_key = st.sidebar.text_input(
+        "アクセスキー（accessKey）",
+        value=str(st.session_state.get("rakuten_access_key", "")),
+        type="password",
+    )
+    st.sidebar.caption(
+        "公開アプリでは Streamlit Cloud の Secrets に "
+        "RAKUTEN_APP_ID と RAKUTEN_ACCESS_KEY を入れてください。"
+    )
+    st.session_state.rakuten_app_id = app_id
+    st.session_state.rakuten_access_key = access_key
+    st.sidebar.markdown("* * * ")
+
+
 def search_rakuten(params):
     """楽天市場の商品検索APIを1回呼ぶ。認証不足と非JSON応答は例外にする。"""
-    app_id = get_setting("RAKUTEN_APP_ID")
-    access_key = get_setting("RAKUTEN_ACCESS_KEY")
+    app_id, access_key = current_credentials()
     if not app_id or not access_key:
         raise RuntimeError(
             "楽天のアプリID（applicationId）とアクセスキー（accessKey）が未設定です。"
-            ".streamlit/secrets.toml の RAKUTEN_APP_ID と RAKUTEN_ACCESS_KEY を確認してください。"
+            "ローカルは .streamlit/secrets.toml、公開アプリは Streamlit Cloud の Secrets に "
+            "RAKUTEN_APP_ID と RAKUTEN_ACCESS_KEY を入れてください。"
         )
 
     query = dict(params)
@@ -124,11 +205,93 @@ def to_int_price(value):
     return int(float(str(value).replace(",", "")))
 
 
+def first_image_url(images):
+    """mediumImageUrls から先頭の画像URLを取り出す。"""
+    if isinstance(images, list) and images:
+        first = images[0]
+        if isinstance(first, dict):
+            return str(first.get("imageUrl") or "").strip()
+        return str(first).strip()
+    if isinstance(images, str):
+        return images.strip()
+    return ""
+
+
+def image_cell(images, item_url):
+    """表に出す画像リンク。画像が無ければ空文字。"""
+    image_url = first_image_url(images)
+    if not image_url:
+        return '<span class="no-image">なし</span>'
+    return (
+        f'<a href="{item_url}" target="_blank" rel="noopener">'
+        f'<img src="{image_url}" alt=""></a>'
+    )
+
+
+def postage_label(flag):
+    """postageFlag を画面用の文言にする。0=送料込、1=送料別。"""
+    try:
+        value = int(flag)
+    except (TypeError, ValueError):
+        return flag
+    if value == 0:
+        return "送料込"
+    if value == 1:
+        return "送料別"
+    return flag
+
+
+DISPLAY_FORMATS = {
+    "最安値": "{:,.0f}",
+    "ポイント数": "{:,.0f}",
+    "価格-ポイント": "{:,.0f}",
+    "レビュー件数": "{:,.0f}",
+    "レビュー平均点": "{:.2f}",
+    "仕入単価": "{:,.0f}",
+    "通販単価": "{:,.0f}",
+    "価格差": "{:,.0f}",
+    "最安時粗利額": "{:,.0f}",
+    "最安時粗利率": "{:.2f}",
+    "推奨価格": "{:,.0f}",
+}
+
+
+def show_result_table(df):
+    """検索結果を横スクロールできる表で出す。pandas 3 では to_html(index=False) が効かない。"""
+    display_df = df.copy()
+    if "送料" in display_df.columns:
+        display_df["送料"] = display_df["送料"].map(postage_label)
+
+    formatters = {
+        column: fmt for column, fmt in DISPLAY_FORMATS.items() if column in display_df.columns
+    }
+
+    def highlight_shop(row):
+        color = "background-color: #ffe0ef;" if row.get("ショップ") == "FRESH ROASTER珈琲問屋 楽天市場店" else ""
+        return [color for _ in row]
+
+    wrap_columns = [column for column in ("ショップ", "商品名") if column in display_df.columns]
+    styled = (
+        display_df.style
+        .hide(axis="index")
+        .apply(highlight_shop, axis=1)
+        .format(formatters, na_rep="")
+    )
+    if wrap_columns:
+        styled = styled.set_properties(
+            subset=wrap_columns,
+            **{"white-space": "normal", "min-width": "180px", "max-width": "420px"},
+        )
+    html = styled.to_html(escape=False)
+    st.markdown(f'<div class="rakuten-result">{html}</div>', unsafe_allow_html=True)
+
+
 st.title('楽天市場 最安値価格検索')
 
 # 機能選択
 selected_item = st.sidebar.radio('検索機能を選んでください', ['個別検索', 'csv検索', '価格更新ファイル作成'])
 st.sidebar.markdown("* * * ")
+render_rakuten_credentials()
 
 
 if selected_item == '個別検索':
@@ -203,12 +366,7 @@ if selected_item == '個別検索':
         df.columns = ['画像', 'ショップ', '商品名', 'URL', '最安値', 'P倍付', '送料', 'レビュー件数', 'レビュー平均点', 'SALE終了']
 
         # 画像にリンクをつける
-        df['画像'] = df.apply(
-            lambda row: f'<a href="{row["URL"]}" target="_blank"><img src="{row["画像"][0]["imageUrl"]}" width="100"></a>' 
-            if isinstance(row["画像"], list) and len(row["画像"]) > 0 and isinstance(row["画像"][0], dict) and "imageUrl" in row["画像"][0] 
-            else '',
-            axis=1
-        )
+        df['画像'] = df.apply(lambda row: image_cell(row["画像"], row["URL"]), axis=1)
 
         # 商品名にリンクをつける
         df['商品名'] = df.apply(
@@ -226,19 +384,8 @@ if selected_item == '個別検索':
 
         df = df[['画像', 'ショップ', '商品名', '最安値', '送料', 'ポイント数', '価格-ポイント', 'レビュー件数', 'レビュー平均点', 'SALE終了']]
 
-        # 特定の条件に基づいて行に色を付ける関数
-        def highlight_shop(row):
-            return ['background-color: #ffe0ef;' if row['ショップ'] == 'FRESH ROASTER珈琲問屋 楽天市場店' else '' for _ in row]
-
-        # スタイルを適用し、レビュー平均点を小数点第2位までフォーマット
-        styled_df = df.style.apply(highlight_shop, axis=1).format({
-            'レビュー平均点': "{:.2f}"
-        })
-        
         # インデックスをリセット
         df = df.reset_index(drop=True)
-
-
 
         st.text('最安値昇順 / 画像クリックで商品ページへ')
         
@@ -253,7 +400,7 @@ if selected_item == '個別検索':
         )
         
         # Streamlitアプリ内でテーブルを表示
-        st.write(styled_df.to_html(escape=False, index=False), unsafe_allow_html=True)
+        show_result_table(df)
 
 
 
@@ -354,12 +501,7 @@ if selected_item == 'csv検索':
                 df_result.columns = ['商品コード', '画像', 'ショップ', '商品名', 'URL', '最安値', 'P倍付', '送料', 'SALE終了', '仕入単価', '通販単価', '税率区分名', '送料区分']
 
                 # 画像にリンクをつける
-                df_result['画像'] = df_result.apply(
-                    lambda row: f'<a href="{row["URL"]}" target="_blank"><img src="{row["画像"][0]["imageUrl"]}" width="100"></a>' 
-                    if isinstance(row["画像"], list) and len(row["画像"]) > 0 and isinstance(row["画像"][0], dict) and "imageUrl" in row["画像"][0] 
-                    else '',
-                    axis=1
-                )
+                df_result['画像'] = df_result.apply(lambda row: image_cell(row["画像"], row["URL"]), axis=1)
 
                 # 商品名にリンクをつける
                 df_result['商品名'] = df_result.apply(
@@ -415,17 +557,6 @@ if selected_item == 'csv検索':
                 df_result = df_result[['商品コード', '画像', 'ショップ', '商品名', '最安値', '送料', '税率区分名', '仕入単価', '通販単価', '価格差', '送料区分', '最安時粗利額', '最安時粗利率', '推奨価格', '変更価格', '変更後粗利額', '変更後粗利率']]
 
 
-                # 特定の条件に基づいて行に色を付ける関数
-                def highlight_shop(row):
-                    return ['background-color: #ffe0ef;' if row['ショップ'] == 'FRESH ROASTER珈琲問屋 楽天市場店' else '' for _ in row]
-
-                # スタイルを適用し、レビュー平均点を小数点第2位までフォーマット
-                styled_df = df_result.style.apply(highlight_shop, axis=1).format({
-                    'レビュー平均点': "{:.2f}",
-                    '最安時粗利率': "{:.2f}"
-                })
-
-
                 # CSVファイルとしてデータを出力するボタン
                 csv = df_result.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
 
@@ -437,7 +568,7 @@ if selected_item == 'csv検索':
                 )
 
                 # Streamlitで結果を表示
-                st.write(styled_df.to_html(escape=False, index=False), unsafe_allow_html=True)
+                show_result_table(df_result)
 
 
             except Exception as e:
@@ -525,12 +656,7 @@ if selected_item == 'csv検索':
                 df_result.columns = ['商品コード', '画像', 'ショップ', '商品名', 'URL', '最安値', 'P倍付', '送料', 'SALE終了', '仕入単価', '通販単価', '税率区分名', '送料区分']
 
                 # 画像にリンクをつける
-                df_result['画像'] = df_result.apply(
-                    lambda row: f'<a href="{row["URL"]}" target="_blank"><img src="{row["画像"][0]["imageUrl"]}" width="100"></a>' 
-                    if isinstance(row["画像"], list) and len(row["画像"]) > 0 and isinstance(row["画像"][0], dict) and "imageUrl" in row["画像"][0] 
-                    else '',
-                    axis=1
-                )
+                df_result['画像'] = df_result.apply(lambda row: image_cell(row["画像"], row["URL"]), axis=1)
 
                 # 商品名にリンクをつける
                 df_result['商品名'] = df_result.apply(
@@ -585,17 +711,6 @@ if selected_item == 'csv検索':
 
                 df_result = df_result[['商品コード', '画像', 'ショップ', '商品名', '最安値', '送料', '税率区分名', '仕入単価', '通販単価', '価格差', '送料区分', '最安時粗利額', '最安時粗利率', '推奨価格', '変更価格', '変更後粗利額', '変更後粗利率']]
 
-                # 特定の条件に基づいて行に色を付ける関数
-                def highlight_shop(row):
-                    return ['background-color: #ffe0ef;' if row['ショップ'] == 'FRESH ROASTER珈琲問屋 楽天市場店' else '' for _ in row]
-                
-                # スタイルを適用し、レビュー平均点を小数点第2位までフォーマット
-                styled_df = df_result.style.apply(highlight_shop, axis=1).format({
-                    'レビュー平均点': "{:.2f}",
-                    '最安時粗利率': "{:.2f}"
-                })
-
-
                 # CSVファイルとしてデータを出力するボタン
                 csv = df_result.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
 
@@ -609,7 +724,7 @@ if selected_item == 'csv検索':
                 )
 
                 # Streamlitで結果を表示
-                st.write(styled_df.to_html(escape=False, index=False), unsafe_allow_html=True)
+                show_result_table(df_result)
 
             except Exception as e:
                 # エラーメッセージを表示
